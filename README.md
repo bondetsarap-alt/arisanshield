@@ -39,11 +39,15 @@ privacy made easy, not a gimmick.
 ```
 src/domain.ts    Group / member / round model, payout rotation, history
 src/identity.ts  Real SDK keyring + Pay Address create/validate (local)
+src/api/         Public AnomaPay v2 backend + indexer clients (original
+                 implementation, see NOTICE.md) + configuration mapping
+src/permit2.ts   Permit2 witness signing for mint deposits (user's wallet)
 src/payment.ts   Payment adapter interface
-                   ├─ LocalSimulationAdapter (active now)
-                   └─ HeliaxBackendAdapter  (plug-in, BSC/USDT)
+                   ├─ HeliaxBackendAdapter  (real BSC/USDT settlement)
+                   ├─ LocalSimulationAdapter (labelled fallback)
+                   └─ ResilientPaymentAdapter (probes, then delegates)
 src/main.ts      Demo UI (Vite + TypeScript, no framework)
-test/            End-to-end flow tests (vitest)
+test/            Flow + API/integration tests (vitest, mocked backend)
 ```
 
 The payment layer is an adapter on purpose: the app logic never changes,
@@ -51,29 +55,35 @@ only the settlement backend does.
 
 ## Integration status — what is real, what is waiting
 
-**Real today, from the official SDK (`@anomaorg/anoma-app-sdk@2.0.1`):**
+**Real today:**
 
 - Keyring generation and Pay Address encode/decode/validation, fully local
-  in the browser. An address created here is a genuine AnomaPay address
-  (184-char Base64URL, CRC-checked, round-trip verified in tests).
-- Transfer *resources* built by the SDK's WASM `TransferBuilder` core for
-  every simulated contribution (payload size shown in the UI receipt).
+  in the browser via the official SDK (`@anomaorg/anoma-app-sdk@2.0.1`).
+  An address created here is a genuine AnomaPay address (184-char
+  Base64URL, CRC-checked, round-trip verified in tests).
+- **Live settlement path** (`HeliaxBackendAdapter`): the Anoma team told
+  builders (21 Dec 2026) that no backend/indexer credentials are issued —
+  the public SDK sources are the builder path, and BSC + USDT run on
+  production. The production backend/indexer are public browser endpoints
+  with no API key, so this app ships its own small client (`src/api/`,
+  original implementation, see `NOTICE.md`): configuration is fetched at
+  runtime (BSC forwarder, verifying key, USDT address + 18 decimals, fee
+  keys — nothing hardcoded), mint pulls USDT via a Permit2 witness
+  signature from the member's own wallet (exact-amount approval), and
+  transfer/withdraw build SDK `Parameters` and submit them for proving +
+  onchain settlement, polling to completion.
+- **Honest fallback**: the backend is region-blocked from some networks
+  (HTTP 451 observed from our build VM; reachable from Indonesia). The app
+  probes on load and, when blocked, runs a clearly-labelled local
+  simulation (red badge, `sim:` references, reason shown) instead of raw
+  errors. We never pretend a mainnet transfer happened.
 
-**Waiting on Heliax (honest blocker):**
-
-- The published npm package contains **no backend/indexer client**, and
-  chain configuration (forwarder, verifying key, BSC/USDT token list, fee
-  keys) only comes from the Heliax backend's `configuration()` response.
-  The official docs still describe the older SDK generation.
-- We have asked Heliax via the BNB Hack builder group which path hackathon
-  builders should use: credentials + a published client, building the SDK
-  from source, or an HTTP API spec — and to confirm BSC + USDT in the
-  production configuration.
-- Until then, **every transfer in this app is an honestly-labelled local
-  simulation** (red "SIMULATION MODE" badge, `sim:` references). We do not
-  pretend any mainnet transfer has happened. `HeliaxBackendAdapter` in
-  `src/payment.ts` documents the exact plug-in steps and refuses to run
-  without backend access.
+**Not yet proven onchain (next step, small real funds):** one full
+mint → shielded transfer → withdraw cycle on BSC (2–3 USDT) recorded for
+the pitch video, tx hashes to be listed here. Fee semantics
+(`baseFee + percentageFee` from `estimate-fee`, added as a fee receiver)
+follow the wire types but have not been observed live yet; the indexer
+resource item shape is parsed defensively for the same reason.
 
 **Trust boundaries, stated plainly:**
 
@@ -102,9 +112,10 @@ members, complete the round payout, and watch the turn rotate.
 
 ## Roadmap to submission
 
-1. Heliax backend access → flip the adapter to `HeliaxBackendAdapter`,
-   verify BSC + USDT from `backend.configuration()`.
-2. One real micro-cycle on BSC (mint → shielded transfer → burn) recorded
-   for the pitch video.
+1. ✅ Live adapter wired to the public backend/indexer; BSC + USDT selected
+   from runtime configuration; labelled simulation fallback for
+   region-blocked visitors.
+2. One real micro-cycle on BSC (mint → shielded transfer → withdraw,
+   2–3 USDT) recorded for the pitch video; tx hashes added above.
 3. Host the static demo, publish the intro post on X, record the pitch
    video, submit on HackQuest before 16 Jan 2027 06:59 WIB.

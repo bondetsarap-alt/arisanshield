@@ -87,7 +87,7 @@ describe("ArisanShield flow", () => {
     ).toThrow(/full/);
   });
 
-  it("Heliax adapter refuses honestly without backend access", async () => {
+  it("Heliax adapter refuses a live contribution without the sender keyring", async () => {
     const adapter = new HeliaxBackendAdapter();
     const id = createIdentity("Sari");
     await expect(
@@ -97,6 +97,18 @@ describe("ArisanShield flow", () => {
         toPayAddress: id.payAddress,
         amountUsdt: 25,
       }),
-    ).rejects.toThrow(/Heliax backend access not configured/);
+    ).rejects.toThrow(/own keyring/);
+  });
+
+  it("simulation uses BSC USDT 18 decimals", async () => {
+    const adapter = new LocalSimulationAdapter();
+    const id = createIdentity("Sari");
+    const receipt = await adapter.contribute({
+      fromName: "Dewi",
+      toName: "Sari",
+      toPayAddress: id.payAddress,
+      amountUsdt: 2.5,
+    });
+    expect(receipt.quantityBaseUnits).toBe(25n * 10n ** 17n);
   });
 });

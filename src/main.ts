@@ -11,13 +11,20 @@ import {
   isFinished,
   type ArisanGroup,
 } from "./domain";
-import { createIdentity, validatePayAddress } from "./identity";
+import { createIdentity, validatePayAddress, type LocalIdentity } from "./identity";
 import { paymentAdapter } from "./payment";
+import { connectInjectedWallet, type EvmWallet } from "./permit2";
+import { formatUnits, type Address } from "viem";
 
 const app = document.getElementById("app")!;
 
 let group: ArisanGroup | undefined;
+let myIdentity: LocalIdentity | undefined;
 let myPayAddress = "";
+/** In-memory keyrings for locally generated (demo) members, by member id. */
+const memberKeyrings = new Map<string, LocalIdentity["keyring"]>();
+let wallet: EvmWallet | undefined;
+let shieldedBalanceText = "";
 let error = "";
 let lastReceipt = "";
 
@@ -31,10 +38,15 @@ function seedDemo(): void {
     memberTarget: 4,
     schedule: "Every Friday",
   });
+  memberKeyrings.clear();
   for (const name of ["Sari (you)", "Dewi", "Rina", "Maya"]) {
     const id = createIdentity(name);
-    if (name.includes("(you)")) myPayAddress = id.payAddress;
-    addMember(group, { name, payAddress: id.payAddress, localDemo: true });
+    if (name.includes("(you)")) {
+      myIdentity = id;
+      myPayAddress = id.payAddress;
+    }
+    const member = addMember(group, { name, payAddress: id.payAddress, localDemo: true });
+    memberKeyrings.set(member.id, id.keyring);
   }
   error = "";
   lastReceipt = "";
@@ -56,8 +68,15 @@ function render(): void {
         payout turn it is — amounts and counterparties stay inside the
         shielded pool, while the group still sees who has contributed.</p>
       </div>
-      <span class="badge sim">SIMULATION MODE — no onchain transfer yet</span>
+      <span class="badge ${paymentAdapter.status === "live" ? "" : "sim"}">${
+        paymentAdapter.status === "live"
+          ? "LIVE — AnomaPay backend connected (BSC + USDT)"
+          : paymentAdapter.status === "simulation"
+            ? "SIMULATION MODE — backend unreachable from here"
+            : "Checking AnomaPay backend…"
+      }</span>
     </header>
+    <p class="hint">${esc(paymentAdapter.statusDetail)}</p>
 
     <div class="grid">
       <section class="card">
@@ -98,6 +117,26 @@ function render(): void {
         ${group.rounds.length ? "Rounds are live." : "Rounds start when the group is full."}</p>` : ""}
       </section>
     </div>
+
+    <section class="card" style="margin-top:18px">
+      <h2>4 · Shielded wallet (mint · transfer · withdraw)</h2>
+      <p class="hint">Real AnomaPay cycle on BSC: mint USDT from your EVM wallet
+      into the shielded pool (Permit2 signature, exact-amount approval), transfer
+      shielded to any Pay Address, or withdraw back to your wallet. Amounts are
+      USDT on <b>BNB Chain (chainId 56)</b>. ${paymentAdapter.status === "live"
+        ? "Backend is live from your region."
+        : "Disabled until the backend is reachable from your region — simulation above still works."}</p>
+      <button id="btn-wallet" class="secondary">${wallet ? `Wallet: ${esc(wallet.address.slice(0, 10))}…` : "Connect EVM wallet"}</button>
+      <button id="btn-balance" class="secondary" ${myIdentity && paymentAdapter.status === "live" ? "" : "disabled"}>Check shielded balance</button>
+      ${shieldedBalanceText ? `<p class="hint">${esc(shieldedBalanceText)}</p>` : ""}
+      <div class="row">
+        <div><label>Amount (USDT)</label><input id="p-amount" type="number" value="2" min="0" step="0.1" /></div>
+        <div><label>Transfer to Pay Address</label><input id="p-to" placeholder="184-character Pay Address" /></div>
+      </div>
+      <button id="btn-mint" ${wallet && myIdentity && paymentAdapter.status === "live" ? "" : "disabled"}>Mint into shielded pool</button>
+      <button id="btn-transfer" class="secondary" ${myIdentity && paymentAdapter.status === "live" ? "" : "disabled"}>Shielded transfer</button>
+      <button id="btn-burn" class="secondary" ${wallet && myIdentity && paymentAdapter.status === "live" ? "" : "disabled"}>Withdraw to wallet</button>
+    </section>
 
     ${group ? `
     <section class="card" style="margin-top:18px">
@@ -144,11 +183,11 @@ function render(): void {
 
     <footer>
       Built for the BNB Chain Privacy Hackathon, AnomaPay track
-      (“Onchain Privacy Made Easy”). Identity and transfer resources use the
-      real Anoma App SDK locally. Shielded settlement on BSC activates once
-      Heliax grants backend access — the published SDK ships no
-      backend/indexer client and chain config comes from the backend, so
-      until then every transfer here is an honestly-labelled simulation.
+      (“Onchain Privacy Made Easy”). Identity uses the real Anoma App SDK
+      locally; settlement talks to the public AnomaPay v2 backend + indexer
+      from your browser (BSC + USDT configuration fetched at runtime, never
+      hardcoded). Where the backend is region-blocked, the app falls back to
+      an honestly-labelled local simulation and says so at the top.
     </footer>
   </div>`;
 
@@ -162,9 +201,61 @@ function fail(e: unknown): void {
 
 function wire(): void {
   document.getElementById("btn-identity")?.addEventListener("click", () => {
-    myPayAddress = createIdentity("You").payAddress;
+    myIdentity = createIdentity("You");
+    myPayAddress = myIdentity.payAddress;
     error = "";
     render();
+  });
+  document.getElementById("btn-wallet")?.addEventListener("click", async () => {
+    try {
+      wallet = await connectInjectedWallet();
+      error = "";
+      render();
+    } catch (e) { fail(e); }
+  });
+  const proofAmount = () =>
+    Number((document.getElementById("p-amount") as HTMLInputElement).value);
+  document.getElementById("btn-balance")?.addEventListener("click", async () => {
+    try {
+      const bal = await paymentAdapter.live.shieldedBalance(myIdentity!.keyring);
+      shieldedBalanceText =
+        `Shielded balance: ${formatUnits(bal.quantity, bal.decimals)} USDT ` +
+        `(${bal.resources} resource${bal.resources === 1 ? "" : "s"}) on BSC.`;
+      error = "";
+      render();
+    } catch (e) { fail(e); }
+  });
+  document.getElementById("btn-mint")?.addEventListener("click", async () => {
+    const amount = proofAmount();
+    if (!confirm(`Mint ${amount} USDT on BNB Chain (chainId 56) from ${wallet!.address} into your shielded pool? This moves real funds.`)) return;
+    try {
+      const receipt = await paymentAdapter.live.mint(amount, myIdentity!.keyring, wallet!);
+      lastReceipt = receipt.detail;
+      error = "";
+      render();
+    } catch (e) { fail(e); }
+  });
+  document.getElementById("btn-transfer")?.addEventListener("click", async () => {
+    const amount = proofAmount();
+    const to = (document.getElementById("p-to") as HTMLInputElement).value.trim();
+    if (!validatePayAddress(to)) { fail(new Error("That is not a valid AnomaPay Pay Address")); return; }
+    if (!confirm(`Shielded-transfer ${amount} USDT on BNB Chain to ${to.slice(0, 14)}…? This moves real funds.`)) return;
+    try {
+      const receipt = await paymentAdapter.live.transfer(amount, myIdentity!.keyring, to);
+      lastReceipt = receipt.detail;
+      error = "";
+      render();
+    } catch (e) { fail(e); }
+  });
+  document.getElementById("btn-burn")?.addEventListener("click", async () => {
+    const amount = proofAmount();
+    if (!confirm(`Withdraw ${amount} USDT on BNB Chain (chainId 56) from your shielded pool to ${wallet!.address}? Backend withdrawal fee may apply.`)) return;
+    try {
+      const receipt = await paymentAdapter.live.burn(amount, myIdentity!.keyring, wallet!.address as Address);
+      lastReceipt = receipt.detail;
+      error = "";
+      render();
+    } catch (e) { fail(e); }
   });
   document.getElementById("btn-demo")?.addEventListener("click", seedDemo);
   document.getElementById("btn-create")?.addEventListener("click", () => {
@@ -196,7 +287,8 @@ function wire(): void {
       const name = (document.getElementById("m-name") as HTMLInputElement).value.trim()
         || `Member ${group!.members.length + 1}`;
       const id = createIdentity(name);
-      addMember(group!, { name, payAddress: id.payAddress, localDemo: true });
+      const member = addMember(group!, { name, payAddress: id.payAddress, localDemo: true });
+      memberKeyrings.set(member.id, id.keyring);
       error = "";
       render();
     } catch (e) { fail(e); }
@@ -207,14 +299,21 @@ function wire(): void {
         const member = group!.members.find((m) => m.id === btn.dataset.contribute)!;
         const round = currentRound(group!)!;
         const recipient = recipientOf(group!, round);
+        if (
+          paymentAdapter.status === "live" &&
+          !confirm(
+            `${member.name} contributes ${group!.contributionUsdt} USDT on BNB Chain (chainId 56) shielded to ${recipient.name}. This moves real funds from ${member.name}'s shielded balance.`,
+          )
+        ) return;
         const receipt = await paymentAdapter.contribute({
           fromName: member.name,
           toName: recipient.name,
           toPayAddress: recipient.payAddress,
           amountUsdt: group!.contributionUsdt,
+          senderKeyring: memberKeyrings.get(member.id),
         });
         markContribution(group!, member.id, "contributed");
-        lastReceipt = `${member.name} → ${recipient.name}: ${receipt.detail} Ref ${receipt.ref} (SIMULATION).`;
+        lastReceipt = `${member.name} → ${recipient.name}: ${receipt.detail} Ref ${receipt.ref}${receipt.simulated ? " (SIMULATION)" : ""}.`;
         error = "";
         render();
       } catch (e) { fail(e); }
@@ -223,8 +322,11 @@ function wire(): void {
   document.getElementById("btn-payout")?.addEventListener("click", () => {
     try {
       const round = currentRound(group!)!;
-      completePayout(group!, `sim:payout-round-${round.index}`);
-      lastReceipt = `Round ${round.index} complete (SIMULATION).`;
+      const live = paymentAdapter.status === "live";
+      completePayout(group!, live ? `settled:round-${round.index}` : `sim:payout-round-${round.index}`);
+      lastReceipt = live
+        ? `Round ${round.index} complete — contributions settled shielded on BSC.`
+        : `Round ${round.index} complete (SIMULATION).`;
       error = "";
       render();
     } catch (e) { fail(e); }
@@ -241,3 +343,6 @@ if (location.hash === "#demo") {
 } else {
   render();
 }
+// Probe the public backend from this browser's region; badge + proof panel
+// update to live or labelled-simulation once it answers.
+void paymentAdapter.init().then(() => render());
