@@ -26,6 +26,18 @@ export const DEFAULT_INDEXER_URL = "https://galileo.v2.prod.heliax.app";
 
 export type FetchFn = typeof fetch;
 
+/**
+ * Default fetch, invoked as a method of globalThis.
+ *
+ * Browsers throw "Failed to execute 'fetch' on 'Window': Illegal
+ * invocation" when the bare global fetch is detached (stored in a field
+ * or passed around) and later called with some other receiver — which
+ * is exactly what `this.fetchFn(...)` did when the constructor default
+ * was the unbound global. Calling through globalThis keeps the correct
+ * receiver, and resolving it at call time lets tests stub it.
+ */
+const defaultFetch: FetchFn = (...args) => globalThis.fetch(...args);
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -45,10 +57,19 @@ const bigintReplacer = (_key: string, value: unknown) =>
   typeof value === "bigint" ? value.toString() : value;
 
 abstract class HttpClient {
+  protected readonly fetchFn: FetchFn;
+
   protected constructor(
     protected readonly baseUrl: string,
-    protected readonly fetchFn: FetchFn,
-  ) {}
+    fetchFn: FetchFn,
+  ) {
+    // Always invoke fetch with globalThis as receiver: an injected bare
+    // `fetch` (or any window-bound function) throws Illegal invocation
+    // when called as `this.fetchFn(...)`. Arrow-function mocks are
+    // unaffected by the explicit receiver.
+    this.fetchFn = ((input: RequestInfo | URL, init?: RequestInit) =>
+      fetchFn.call(globalThis, input, init)) as FetchFn;
+  }
 
   protected async request<T>(
     method: "GET" | "POST",
@@ -84,7 +105,7 @@ abstract class HttpClient {
 
 /** Proving + submission backend (pay.v2.prod.heliax.app). */
 export class BackendClient extends HttpClient {
-  constructor(baseUrl = DEFAULT_BACKEND_URL, fetchFn: FetchFn = fetch) {
+  constructor(baseUrl = DEFAULT_BACKEND_URL, fetchFn: FetchFn = defaultFetch) {
     super(baseUrl.replace(/\/$/, ""), fetchFn);
   }
 
@@ -159,7 +180,7 @@ export class BackendClient extends HttpClient {
 
 /** Resource indexer (galileo.v2.prod.heliax.app). */
 export class IndexerClient extends HttpClient {
-  constructor(baseUrl = DEFAULT_INDEXER_URL, fetchFn: FetchFn = fetch) {
+  constructor(baseUrl = DEFAULT_INDEXER_URL, fetchFn: FetchFn = defaultFetch) {
     super(baseUrl.replace(/\/$/, ""), fetchFn);
   }
 

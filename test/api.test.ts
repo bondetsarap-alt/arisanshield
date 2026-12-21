@@ -100,6 +100,46 @@ describe("backend configuration mapping", () => {
 });
 
 describe("api clients", () => {
+  it("default fetch keeps globalThis receiver (no Illegal invocation)", async () => {
+    // Regression: browsers throw "Failed to execute 'fetch' on 'Window':
+    // Illegal invocation" when the bare global fetch is stored and later
+    // called as this.fetchFn(...). Simulate that receiver check.
+    const original = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = function (this: unknown, input: string | URL | Request) {
+      if (this !== globalThis) {
+        throw new TypeError(
+          "Failed to execute 'fetch' on 'Window': Illegal invocation",
+        );
+      }
+      urls.push(String(input));
+      return Promise.resolve(
+        new Response(JSON.stringify({ configurations: [], status: "ok" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    } as typeof fetch;
+    try {
+      // No fetchFn injected: exercises the constructor defaults, exactly
+      // like the browser app (payment adapter passes undefined).
+      const backend = new BackendClient("https://pay.example", undefined);
+      const indexer = new IndexerClient("https://galileo.example", undefined);
+      await backend.configuration();
+      await indexer.health();
+      // An explicitly injected bare fetch must also be re-bound.
+      const bare = new BackendClient("https://pay.example", globalThis.fetch);
+      await bare.configuration();
+    } finally {
+      globalThis.fetch = original;
+    }
+    expect(urls).toEqual([
+      "https://pay.example/configuration/all",
+      "https://galileo.example/health",
+      "https://pay.example/configuration/all",
+    ]);
+  });
+
   it("backend client hits v2 paths and serializes bigints as strings", async () => {
     const calls: string[] = [];
     const backend = new BackendClient(
